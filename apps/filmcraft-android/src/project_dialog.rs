@@ -1,0 +1,150 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use eframe::egui;
+use filmcraft_ui_egui::i18n::t;
+use filmcraft_ui_egui::native_dialogs::{FileDialog, with_save_extension};
+
+type PickerHook = Box<dyn FnMut(FileDialog) -> Receiver<Vec<String>>>;
+
+use crate::project_paths::{file_name, workspace_files, writable_path};
+
+pub struct ProjectDialog {
+    root: PathBuf,
+    requests: Receiver<(FileDialog, Sender<Vec<String>>)>,
+    active: Option<Selection>,
+}
+
+struct Selection {
+    reply: Sender<Vec<String>>,
+    kind: SelectionKind,
+}
+
+enum SelectionKind {
+    Open { files: Vec<String>, selected: BTreeSet<String>, multiple: bool },
+    Save { name: String, replacement: Option<String>, extensions: Vec<String>, error: Option<String> },
+    Folder,
+}
+
+impl ProjectDialog {
+    pub fn new(root: PathBuf) -> (Self, PickerHook) {
+        let (sender, requests) = mpsc::channel();
+        let show = Box::new(move |request| {
+            let (reply, result) = mpsc::channel();
+            let _ = sender.send((request, reply));
+            result
+        });
+        (Self { root, requests, active: None }, show)
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if self.active.is_none()
+            && let Ok((request, reply)) = self.requests.try_recv()
+        {
+            let kind = match request {
+                FileDialog::OpenFiles { exts } => self.open_selection(&exts, true),
+                FileDialog::OpenFile { exts, .. } | FileDialog::Relink { exts, .. } => self.open_selection(&exts, false),
+                FileDialog::OpenProject => self.open_selection(&["fcproj".into()], false),
+                FileDialog::SaveProject { name } => Ok(save_selection(name, vec!["fcproj".into()])),
+                FileDialog::SaveAs { name, exts, adds_ext, .. } => Ok(save_selection(name, if adds_ext { exts } else { Vec::new() })),
+                FileDialog::Folder { .. } => Ok(SelectionKind::Folder),
+            };
+            let kind = match kind {
+                Ok(kind) => kind,
+                Err(error) => {
+                    log::warn!("Could not list FilmCraft Projects: {error}");
+                    let _ = reply.send(Vec::new());
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            self.active = Some(Selection { reply, kind });
+        }
+        let Some(selection) = self.active.as_mut() else { return };
+        let width = (ctx.content_rect().width() - 32.0).clamp(120.0, 440.0);
+        let height = (ctx.content_rect().height() - 150.0).max(64.0);
+        let dialog = egui::Modal::new(egui::Id::unique("android-project-dialog")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading(t("FilmCraft Projects"));
+            let mut answer = None;
+            match &mut selection.kind {
+                SelectionKind::Open { files, selected, multiple } => {
+                    if files.is_empty() {
+                        ui.label(t("This folder has no matching files."));
+                    }
+                    let row_height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical().max_height(height).show_rows(ui, row_height, files.len(), |ui, rows| {
+                        for name in files.get(rows).unwrap_or_default() {
+                            let button = egui::Button::selectable(selected.contains(name), name.as_str()).truncate();
+                            if ui.add(button).on_hover_text(name.as_str()).clicked() {
+                                if !*multiple {
+                                    selected.clear();
+                                }
+                                if !selected.remove(name) {
+                                    selected.insert(name.clone());
+                                }
+                            }
+                        }
+                    });
+                    if ui.add_enabled(!selected.is_empty(), egui::Button::new(t("Open"))).clicked() {
+                        answer = Some(selected.iter().map(|name| self.root.join(name).to_string_lossy().into_owned()).collect());
+                    }
+                }
+                SelectionKind::Save { name, replacement, extensions, error } => {
+                    if ui.text_edit_singleline(name).changed() {
+                        *replacement = None;
+                        *error = None;
+                    }
+                    let normalized = with_save_extension(name, extensions);
+                    let target = file_name(name).and_then(|_| file_name(&normalized)).map(|name| self.root.join(name));
+                    match target {
+                        Ok(path) => {
+                            let replacing = replacement.as_deref() == Some(name.as_str());
+                            if replacing {
+                                ui.label(t("Replace the existing file?"));
+                            }
+                            if ui.button(if replacing { t("Replace") } else { t("Save") }).clicked() {
+                                match writable_path(&self.root, &path) {
+                                    Ok(path) if path.exists() && !replacing => *replacement = Some(name.clone()),
+                                    Ok(path) => answer = Some(vec![path.to_string_lossy().into_owned()]),
+                                    Err(problem) => *error = Some(problem.to_string()),
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            ui.label(t(message));
+                        }
+                    }
+                    if let Some(message) = error {
+                        ui.label(message.as_str());
+                    }
+                }
+                SelectionKind::Folder => {
+                    if ui.button(t("Use Projects folder")).clicked() {
+                        answer = Some(vec![self.root.to_string_lossy().into_owned()]);
+                    }
+                }
+            }
+            let cancelled = ui.button(t("Cancel")).clicked();
+            (answer, cancelled)
+        });
+        let closed = dialog.should_close();
+        let (answer, cancelled) = dialog.inner;
+        if (answer.is_some() || cancelled || closed)
+            && let Some(active) = self.active.take()
+        {
+            let _ = active.reply.send(answer.unwrap_or_default());
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_selection(&self, extensions: &[String], multiple: bool) -> std::io::Result<SelectionKind> {
+        Ok(SelectionKind::Open { files: workspace_files(&self.root, extensions)?, selected: BTreeSet::new(), multiple })
+    }
+}
+
+fn save_selection(suggested: String, extensions: Vec<String>) -> SelectionKind {
+    let name = Path::new(&suggested).file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+    SelectionKind::Save { name, replacement: None, extensions, error: None }
+}

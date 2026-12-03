@@ -1968,6 +1968,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-android"
+version = "0.20.1"
+dependencies = [
+ "cpal",
+ "eframe",
+ "filmcraft-engine",
+ "filmcraft-ui-egui",
+ "log",
+ "winit",
+]
+
+[[package]]
 name = "filmcraft-audio-dsp"
 version = "0.20.1"
 dependencies = [
