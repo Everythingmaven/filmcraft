@@ -8,12 +8,15 @@ use filmcraft_ui_egui::native_dialogs::{FileDialog, with_save_extension};
 
 type PickerHook = Box<dyn FnMut(FileDialog) -> Receiver<Vec<String>>>;
 
+use crate::files_bridge::FilesOpen;
 use crate::project_paths::{file_name, workspace_files, writable_path};
 
 pub struct ProjectDialog {
     root: PathBuf,
     requests: Receiver<(FileDialog, Sender<Vec<String>>)>,
     active: Option<Selection>,
+    android_open: Option<FilesOpen>,
+    files_error: Option<String>,
 }
 
 struct Selection {
@@ -22,7 +25,7 @@ struct Selection {
 }
 
 enum SelectionKind {
-    Open { files: Vec<String>, selected: BTreeSet<String>, multiple: bool },
+    Open { files: Vec<String>, selected: BTreeSet<String>, multiple: bool, extensions: Vec<String> },
     Save { name: String, replacement: Option<String>, extensions: Vec<String>, error: Option<String> },
     Folder,
 }
@@ -35,10 +38,38 @@ impl ProjectDialog {
             let _ = sender.send((request, reply));
             result
         });
-        (Self { root, requests, active: None }, show)
+        (Self { root, requests, active: None, android_open: None, files_error: None }, show)
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.android_open.as_ref() {
+            let Some(result) = pending.poll() else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                return;
+            };
+            let tree = pending.is_tree();
+            self.android_open = None;
+            match result {
+                Ok(paths) if tree => {
+                    if !paths.is_empty()
+                        && let Some(Selection { kind: SelectionKind::Open { files, selected, .. }, .. }) = self.active.as_mut()
+                    {
+                        *files = paths;
+                        selected.clear();
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(paths) => {
+                    if let Some(active) = self.active.take() {
+                        let _ = active.reply.send(paths);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(error) => self.files_error = Some(error.to_string()),
+            }
+        }
+
         if self.active.is_none()
             && let Ok((request, reply)) = self.requests.try_recv()
         {
@@ -59,24 +90,36 @@ impl ProjectDialog {
                     return;
                 }
             };
+            self.files_error = None;
             self.active = Some(Selection { reply, kind });
         }
         let Some(selection) = self.active.as_mut() else { return };
         let width = (ctx.content_rect().width() - 32.0).clamp(120.0, 440.0);
         let height = (ctx.content_rect().height() - 150.0).max(64.0);
+        let mut launch = None;
         let dialog = egui::Modal::new(egui::Id::unique("android-project-dialog")).show(ctx, |ui| {
             ui.set_width(width);
             ui.heading(t("FilmCraft Projects"));
             let mut answer = None;
             match &mut selection.kind {
-                SelectionKind::Open { files, selected, multiple } => {
+                SelectionKind::Open { files, selected, multiple, extensions } => {
+                    if ui.button("Browse Android Files…").clicked() {
+                        launch = Some((false, *multiple, extensions.clone()));
+                    }
+                    if ui.button("Import Android folder…").clicked() {
+                        launch = Some((true, *multiple, extensions.clone()));
+                    }
+                    if let Some(error) = self.files_error.as_deref() {
+                        ui.label(error);
+                    }
                     if files.is_empty() {
                         ui.label(t("This folder has no matching files."));
                     }
                     let row_height = ui.spacing().interact_size.y;
                     egui::ScrollArea::vertical().max_height(height).show_rows(ui, row_height, files.len(), |ui, rows| {
                         for name in files.get(rows).unwrap_or_default() {
-                            let button = egui::Button::selectable(selected.contains(name), name.as_str()).truncate();
+                            let label = Path::new(name).file_name().and_then(|name| name.to_str()).unwrap_or(name);
+                            let button = egui::Button::selectable(selected.contains(name), label).truncate();
                             if ui.add(button).on_hover_text(name.as_str()).clicked() {
                                 if !*multiple {
                                     selected.clear();
@@ -98,6 +141,12 @@ impl ProjectDialog {
                     }
                     let normalized = with_save_extension(name, extensions);
                     let target = file_name(name).and_then(|_| file_name(&normalized)).map(|name| self.root.join(name));
+                    if ui.button("Save to Android Files…").clicked() {
+                        match crate::files_bridge::provider_save_path(&self.root, &normalized) {
+                            Ok(path) => answer = Some(vec![path.to_string_lossy().into_owned()]),
+                            Err(problem) => *error = Some(problem.to_string()),
+                        }
+                    }
                     match target {
                         Ok(path) => {
                             let replacing = replacement.as_deref() == Some(name.as_str());
@@ -126,9 +175,21 @@ impl ProjectDialog {
                     }
                 }
             }
+            crate::files_bridge::copy_tool(ui, &self.root);
             let cancelled = ui.button(t("Cancel")).clicked();
             (answer, cancelled)
         });
+        if let Some((tree, multiple, extensions)) = launch {
+            let pending = if tree { FilesOpen::start_tree(&self.root, extensions) } else { FilesOpen::start(&self.root, multiple, extensions) };
+            match pending {
+                Ok(pending) => {
+                    self.android_open = Some(pending);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                }
+                Err(error) => self.files_error = Some(error.to_string()),
+            }
+            return;
+        }
         let closed = dialog.should_close();
         let (answer, cancelled) = dialog.inner;
         if (answer.is_some() || cancelled || closed)
@@ -140,7 +201,9 @@ impl ProjectDialog {
     }
 
     fn open_selection(&self, extensions: &[String], multiple: bool) -> std::io::Result<SelectionKind> {
-        Ok(SelectionKind::Open { files: workspace_files(&self.root, extensions)?, selected: BTreeSet::new(), multiple })
+        let mut files = workspace_files(&self.root, extensions)?;
+        files.extend(crate::files_bridge::recovery_files(&self.root).into_iter().filter(|name| crate::files_bridge::matches_extension(name, extensions)));
+        Ok(SelectionKind::Open { files, selected: BTreeSet::new(), multiple, extensions: extensions.to_vec() })
     }
 }
 

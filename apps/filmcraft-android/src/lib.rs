@@ -1,6 +1,7 @@
 #![cfg(target_os = "android")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod files_bridge;
 mod project_dialog;
 mod project_paths;
 
@@ -24,7 +25,26 @@ impl eframe::App for AndroidEditor {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.app.ui(ui, frame);
+        // Keep the original workspace layout and tool order on narrow windows.
+        // Dragging the scrollbar pans the workspace. Pointer drags inside it still go to the editor.
+        const WORKSPACE_WIDTH: f32 = 900.0;
+        if ui.available_width() < WORKSPACE_WIDTH {
+            ui.scope(|ui| {
+                // Reserve room under the status bar for the workspace scroll handle.
+                ui.spacing_mut().scroll.floating = false;
+                egui::ScrollArea::horizontal()
+                    .id_salt("android-workspace")
+                    .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(WORKSPACE_WIDTH);
+                        self.app.ui(ui, frame);
+                    });
+            });
+        } else {
+            self.app.ui(ui, frame);
+        }
         self.picker.show(ui.ctx());
     }
 
@@ -53,6 +73,8 @@ fn android_main(activity: AndroidApp) {
             std::fs::create_dir_all(&projects)?;
             let (picker, run_dialog) = project_dialog::ProjectDialog::new(projects.canonicalize()?);
             let mut session = Session::default();
+            session.on_output_written = Some(files_bridge::provider_save_finished);
+            session.on_multi_output_written = Some(files_bridge::provider_export_finished);
             if let Err(error) = session.start_autosave(filmcraft_engine::autosave::AutosaveConfig::new(dir)) {
                 log::warn!("Autosave and recovery could not start: {error}");
             }

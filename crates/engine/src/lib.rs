@@ -517,6 +517,10 @@ pub struct Session {
     pub state: EditorState,
     pub media: Arc<MediaPool>,
     pub services: Arc<dyn Services>,
+    /// Host action after a successful native project or single-file export write.
+    pub on_output_written: Option<fn(&std::path::Path) -> std::io::Result<()>>,
+    /// Host action after a successful multi-file export, given its base output path.
+    pub on_multi_output_written: Option<fn(&std::path::Path) -> std::io::Result<()>>,
     pub events: Vec<Event>,
     /// Commands executed (for macros/debugging): (id, params).
     pub journal: Vec<(String, Value)>,
@@ -646,6 +650,8 @@ impl Session {
             },
             media: Arc::new(MediaPool::default()),
             services,
+            on_output_written: None,
+            on_multi_output_written: None,
             events: Vec::new(),
             journal: Vec::new(),
             jobs: Vec::new(),

@@ -5354,6 +5354,9 @@ fn write_project(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
         s.saved_revision = s.revision;
         s.loaded_schema = filmcraft_format::SCHEMA_VERSION;
     }
+    if let Some(written) = s.on_output_written {
+        written(std::path::Path::new(path)).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
     Ok(json!({"path": path, "bytes": bytes.len(), "ms": t0.elapsed().as_secs_f64() * 1000.0, "backup": backup}))
 }
 

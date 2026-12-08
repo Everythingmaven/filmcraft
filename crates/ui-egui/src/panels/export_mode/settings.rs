@@ -419,6 +419,23 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
     if open_manager {
         app.ui.export.manager = Some(PresetManager { selected: app.ui.export.preset.clone(), ..Default::default() });
     }
+    #[cfg(target_os = "android")]
+    if pick_folder && !busy {
+        let output = super::output_path(&app.ui.export);
+        let ext = app.ui.export.settings.extension();
+        app.pick_ui(FileDialog::save_as(tl!("Export Media"), &[ext], &output), |app, paths| {
+            if let Some(path) = paths.first() {
+                let path = std::path::Path::new(path);
+                if let Some(parent) = path.parent() {
+                    app.ui.export.location = parent.to_string_lossy().into_owned();
+                }
+                if let Some(stem) = path.file_stem() {
+                    app.ui.export.file_name = stem.to_string_lossy().into_owned();
+                }
+            }
+        });
+        pick_folder = false;
+    }
     if pick_folder && !busy {
         app.pick_ui(FileDialog::Folder { at: None }, |app, paths| {
             if let Some(d) = paths.into_iter().next() {
